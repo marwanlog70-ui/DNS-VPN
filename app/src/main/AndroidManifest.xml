@@ -18,6 +18,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".LogActivity"
+            android:exported="false"
+            android:label="MR DNS Log" />
+
         <service
             android:name=".DnsVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"

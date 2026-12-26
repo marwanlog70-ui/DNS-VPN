@@ -8,6 +8,11 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import com.mrdns.vpn.mrdns.MrDnsConfig
+import com.mrdns.vpn.mrdns.MrDnsConfigStore
+import com.mrdns.vpn.mrdns.MrDnsLogger
+import com.mrdns.vpn.mrdns.MrDnsManager
+import com.mrdns.vpn.mrdns.MrDnsStage
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
@@ -21,20 +26,41 @@ class DnsVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.mrdns.vpn.START"
         const val ACTION_STOP = "com.mrdns.vpn.STOP"
+        // New: which protocol to run, and (for MR DNS) which saved config to use.
+        const val EXTRA_PROTOCOL = "protocol"
+        const val EXTRA_CONFIG_NAME = "config_name"
+        const val PROTOCOL_LEGACY_DNS_FORWARD = "legacy_dns_forward"
+        const val PROTOCOL_MR_DNS_TUNNEL = "mr_dns_tunnel"
+
         private const val CHANNEL = "dns_vpn_status"
         private const val UPSTREAM = "105.73.34.105"
         private const val DNS_PORT = 53
         private const val VIRTUAL_DNS = "10.10.0.1"
         @Volatile var running = false
+        @Volatile var activeProtocol: String = PROTOCOL_LEGACY_DNS_FORWARD
     }
 
     private var tun: ParcelFileDescriptor? = null
     @Volatile private var working = false
+    private var protocol: String = PROTOCOL_LEGACY_DNS_FORWARD
+    private var mrDnsConfig: MrDnsConfig? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopVpn()
             ACTION_START -> {
+                protocol = intent.getStringExtra(EXTRA_PROTOCOL) ?: PROTOCOL_LEGACY_DNS_FORWARD
+                if (protocol == PROTOCOL_MR_DNS_TUNNEL) {
+                    val configName = intent.getStringExtra(EXTRA_CONFIG_NAME)
+                    mrDnsConfig = MrDnsConfigStore.list(this).find { it.name == configName }
+                        ?: MrDnsConfigStore.lastSelected(this)
+                    if (mrDnsConfig == null || mrDnsConfig?.isValid() != true) {
+                        MrDnsLogger.log(MrDnsStage.ERROR, "no valid MR DNS config selected", isError = true)
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                }
+                activeProtocol = protocol
                 startForeground(1, buildNotification())
                 if (!working) startVpn()
             }
@@ -44,17 +70,36 @@ class DnsVpnService : VpnService() {
 
     private fun startVpn() {
         try {
-            val builder = Builder()
-                .setSession("DNS VPN")
-                .setMtu(1500)
-                .addAddress("10.10.0.2", 32)
-                .addDnsServer(VIRTUAL_DNS)
-                .addRoute(VIRTUAL_DNS, 32)
+            val builder = Builder().setSession(if (protocol == PROTOCOL_MR_DNS_TUNNEL) "MR DNS Tunnel" else "DNS VPN")
+            if (protocol == PROTOCOL_MR_DNS_TUNNEL) {
+                val cfg = mrDnsConfig!!
+                builder.setMtu(cfg.mtu)
+                    .addAddress("10.11.0.2", 32)
+                    .addDnsServer("1.1.1.1") // reachable once traffic is routed through the VPS, not used by the tunnel setup itself
+                    .addRoute("0.0.0.0", 0)  // route ALL device traffic through the tunnel, per requirement #2/#6
+            } else {
+                builder.setMtu(1500)
+                    .addAddress("10.10.0.2", 32)
+                    .addDnsServer(VIRTUAL_DNS)
+                    .addRoute(VIRTUAL_DNS, 32)
+            }
             tun = builder.establish() ?: throw IllegalStateException("Could not establish VPN")
             working = true
             running = true
-            thread(name = "dns-vpn-tun") { packetLoop() }
+            if (protocol == PROTOCOL_MR_DNS_TUNNEL) {
+                val fd = tun!!.fileDescriptor
+                MrDnsManager.connect(
+                    config = mrDnsConfig!!,
+                    tunInput = FileInputStream(fd),
+                    tunOutput = FileOutputStream(fd),
+                    protectUdp = { socket -> protect(socket) },
+                    protectTcp = { socket -> protect(socket) }
+                )
+            } else {
+                thread(name = "dns-vpn-tun") { packetLoop() }
+            }
         } catch (e: Exception) {
+            MrDnsLogger.log(MrDnsStage.ERROR, "startVpn failed: ${e.message}", isError = true)
             working = false
             running = false
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -230,6 +275,9 @@ class DnsVpnService : VpnService() {
     private fun stopVpn() {
         working = false
         running = false
+        if (protocol == PROTOCOL_MR_DNS_TUNNEL) {
+            MrDnsManager.disconnect()
+        }
         try { tun?.close() } catch (_: Exception) {}
         tun = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -243,10 +291,12 @@ class DnsVpnService : VpnService() {
         }
         val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val title = if (protocol == PROTOCOL_MR_DNS_TUNNEL) "MR DNS Tunnel" else "DNS VPN"
+        val text = if (protocol == PROTOCOL_MR_DNS_TUNNEL) "MR DNS Tunnel is connecting/running" else "DNS forwarding service is running"
         return if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, CHANNEL)
-                .setContentTitle("DNS VPN")
-                .setContentText("DNS forwarding service is running")
+                .setContentTitle(title)
+                .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(pending)
                 .setOngoing(true)
@@ -254,7 +304,7 @@ class DnsVpnService : VpnService() {
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("DNS VPN").setContentText("DNS forwarding service is running")
+                .setContentTitle(title).setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done).setOngoing(true).build()
         }
     }
@@ -262,6 +312,9 @@ class DnsVpnService : VpnService() {
     override fun onDestroy() {
         working = false
         running = false
+        if (protocol == PROTOCOL_MR_DNS_TUNNEL) {
+            MrDnsManager.disconnect()
+        }
         try { tun?.close() } catch (_: Exception) {}
         tun = null
         super.onDestroy()
